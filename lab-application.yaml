@@ -1,0 +1,510 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: >-
+  Application Template: Multi-AZ, scalable Cafe web application.
+  Deploys an internet-facing ALB across public subnets, an Auto Scaling Group
+  of web servers across private subnets, and a Multi-AZ RDS MySQL instance.
+  All networking resources are imported from the network stack.
+
+# This template creates:
+#   ALB Security Group         — HTTP 80 from anywhere
+#   Web Server Security Group  — HTTP from ALB SG, SSH from Bastion SG
+#   RDS Security Group         — MySQL 3306 from web server SG only
+#   Application Load Balancer  — internet-facing, across both public subnets
+#   ALB Target Group           — HTTP:80, health check on /cafe/index.php
+#   ALB Listener               — HTTP:80 -> target group
+#   Launch Template            — AL2, Apache/PHP/MariaDB, Cafe app via UserData
+#   Auto Scaling Group         — across both private subnets, CPU scaling policy
+#   RDS DB Subnet Group        — spans both private subnets
+#   RDS MySQL Instance         — Multi-AZ, in the private DB subnet group
+
+######################
+# Parameters section
+######################
+
+Parameters:
+
+  # ── Network stack reference ────────────────────────────────────────────────
+  # Unchanged from the original template. This is the only value needed to
+  # wire all Fn::ImportValue calls to the correct network stack exports.
+
+  NetworkStackName:
+    Description: >-
+      Name of the active CloudFormation network stack whose exports this stack
+      will import (VPC ID, subnet IDs, Bastion SG ID).
+    Type: String
+    MinLength: 1
+    MaxLength: 255
+    AllowedPattern: '^[a-zA-Z][-a-zA-Z0-9]*$'
+    Default: lab-network
+
+  # ── AMI ────────────────────────────────────────────────────────────────────
+  # Unchanged from the original template. SSM resolves the latest AL2 AMI at
+  # deploy time, so the stack is always current without manual AMI lookups.
+
+  AmazonLinuxAMIID:
+    Description: Latest Amazon Linux 2 AMI, resolved automatically from SSM.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+
+  # ── EC2 / ASG settings ─────────────────────────────────────────────────────
+  # Added: parameterizing instance type and key pair makes the template
+  # reusable across environments without editing resource properties directly.
+
+  InstanceType:
+    Description: EC2 instance type for the web server Launch Template.
+    Type: String
+    Default: t2.micro
+    AllowedValues:
+      - t2.micro
+      - t2.small
+      - t2.medium
+      - t3.micro
+      - t3.small
+      - t3.medium
+    ConstraintDescription: Must be a valid EC2 instance type from the allowed list.
+
+  KeyPairName:
+    Description: >-
+      Name of an existing EC2 KeyPair for SSH access to web servers via the
+      Bastion host. Must match the key pair used by the network stack Bastion.
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: cloud-class-fall-2026-nv
+
+  # ── Auto Scaling Group size ────────────────────────────────────────────────
+  # Added: externalizing ASG bounds lets you scale the fleet at deploy time
+  # without changing template code (e.g. set Min=2 for production HA).
+
+  ASGMinSize:
+    Description: Minimum number of web server instances in the Auto Scaling Group.
+    Type: Number
+    Default: 1
+    MinValue: 1
+
+  ASGMaxSize:
+    Description: Maximum number of web server instances in the Auto Scaling Group.
+    Type: Number
+    Default: 4
+    MinValue: 1
+
+  # ── RDS settings ───────────────────────────────────────────────────────────
+  # Added: all RDS configuration is parameterized so the same template can be
+  # used for dev (small instance, no Multi-AZ) and prod without code changes.
+  # NoEcho: true prevents the password from appearing in the console or CLI.
+
+  DBName:
+    Description: Name of the initial MySQL database.
+    Type: String
+    Default: cafedb
+    MinLength: 1
+    MaxLength: 64
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+    ConstraintDescription: Must begin with a letter and contain only alphanumeric characters.
+
+  DBUsername:
+    Description: MySQL master username.
+    Type: String
+    Default: cafeadmin
+    MinLength: 1
+    MaxLength: 16
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+    ConstraintDescription: Must begin with a letter and contain only alphanumeric characters.
+
+  DBPassword:
+    Description: MySQL master password (8-41 characters).
+    Type: String
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: '[a-zA-Z0-9!@#$%^&*()_+=-]*'
+    ConstraintDescription: Must be 8-41 characters using letters, numbers, or common special characters.
+    NoEcho: true     # Prevents the password from being displayed in the console, CLI, or API responses
+
+  DBInstanceClass:
+    Description: RDS instance class.
+    Type: String
+    Default: db.t3.micro
+    AllowedValues:
+      - db.t3.micro
+      - db.t3.small
+      - db.t3.medium
+      - db.m5.large
+    ConstraintDescription: Must be a valid RDS instance class from the allowed list.
+
+  DBAllocatedStorage:
+    Description: Allocated storage for the RDS instance in GiB.
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1024
+
+  DBMultiAZ:
+    Description: >-
+      Deploy RDS as Multi-AZ (true) or Single-AZ (false).
+      Multi-AZ is recommended for production workloads.
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+######################
+# Resources section
+######################
+
+Resources:
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # SECURITY GROUPS
+  # Three-tier model: ALB -> Web servers -> RDS. Each tier only accepts traffic
+  # from the tier directly above it, so the blast radius of any compromise is
+  # contained to that tier.
+  # ════════════════════════════════════════════════════════════════════════════
+
+  # ── ALB Security Group ─────────────────────────────────────────────────────
+  # Added: the ALB is the only resource that accepts public internet traffic.
+  # Outbound is unrestricted so the ALB can forward to any web server instance.
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the internet to the Application Load Balancer
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0     # ALB is the public entry point; internet access is intentional
+      Tags:
+        - Key: Name
+          Value: Cafe ALB Security Group
+
+  # ── Web Server Security Group ──────────────────────────────────────────────
+  # Added: replaces the original group that allowed HTTP from 0.0.0.0/0.
+  # Web servers are now private; only the ALB (via SG reference) can send HTTP,
+  # and only the Bastion (via SG reference imported from the network stack) can SSH.
+  # Using SG-to-SG rules (SourceSecurityGroupId) is more robust than CIDR rules
+  # because it tracks instance IPs automatically.
+
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from ALB and SSH from Bastion only
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp     # HTTP from the ALB security group only
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp     # SSH from the Bastion security group only (imported from network stack)
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId:
+            Fn::ImportValue: !Sub '${NetworkStackName}-BastionSGID'
+      Tags:
+        - Key: Name
+          Value: Cafe Web Server Security Group
+
+  # ── RDS Security Group ─────────────────────────────────────────────────────
+  # Added: RDS is the innermost tier. Only web servers may connect on 3306.
+  # No SSH, no public access, no CIDR-based rules.
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL from web servers only
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      SecurityGroupIngress:
+        - IpProtocol: tcp     # MySQL from the web server security group only
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: Cafe RDS Security Group
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # APPLICATION LOAD BALANCER
+  # Added: replaces the single public EC2 instance as the traffic entry point.
+  # The ALB distributes requests across healthy ASG instances in both AZs,
+  # providing both load balancing and health-based failover.
+  # ════════════════════════════════════════════════════════════════════════════
+
+  # ── Target Group ───────────────────────────────────────────────────────────
+  # The ALB forwards traffic to instances registered in this target group.
+  # The health check path /cafe/index.php is the Cafe app's known entry point;
+  # instances are only added to rotation after passing this check.
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: CafeTargetGroup
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPCID'
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: '80'
+      HealthCheckPath: /cafe/index.php     # Cafe app entry point; 200 response = healthy
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2             # Require 2 consecutive successes before marking healthy
+      UnhealthyThresholdCount: 3           # Allow 3 consecutive failures before marking unhealthy
+      Tags:
+        - Key: Name
+          Value: Cafe ALB Target Group
+
+  # ── Application Load Balancer ──────────────────────────────────────────────
+  # internet-facing: the ALB gets a public DNS name and is reachable from the
+  # internet. It is placed in both public subnets for AZ redundancy.
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: CafeALB
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet1ID'   # AZ1 public subnet
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet2ID'   # AZ2 public subnet
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: Cafe Application Load Balancer
+
+  # ── ALB Listener ───────────────────────────────────────────────────────────
+  # Listens on HTTP:80 and forwards all traffic to the target group.
+  # To add HTTPS later, add a port-443 listener with an ACM certificate and
+  # redirect HTTP to HTTPS; no other resources need to change.
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # LAUNCH TEMPLATE + AUTO SCALING GROUP
+  # Added: replaces the single WebServerInstance. The Launch Template defines
+  # the instance configuration; the ASG manages the fleet lifecycle across AZs.
+  # ════════════════════════════════════════════════════════════════════════════
+
+  # ── Launch Template ────────────────────────────────────────────────────────
+  # UserData installs Apache, PHP, MariaDB client, and stress, pulls the Cafe
+  # application and DB schema from S3, configures getAppParameters.php with the
+  # RDS endpoint and credentials, and seeds the database if not yet initialized.
+  #
+  # Note on IMDSv2 (HttpTokens: required): enforces the more secure instance
+  # metadata service version.
+
+  CafeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: CafeLaunchTemplate
+      LaunchTemplateData:
+        ImageId: !Ref AmazonLinuxAMIID       # Latest AL2, resolved from SSM at deploy time
+        InstanceType: !Ref InstanceType      # Parameterized — default t2.micro
+        KeyName: !Ref KeyPairName            # For SSH access through the Bastion
+        SecurityGroupIds:
+          - !Ref WebServerSecurityGroup      # Only attach the web server SG; no public access
+        MetadataOptions:
+          HttpTokens: required               # Enforce IMDSv2
+          HttpPutResponseHopLimit: 1
+        UserData:
+          Fn::Base64:
+            # !Sub replaces ${...} references with actual values before base64-encoding.
+            !Sub |
+              #!/bin/bash -xe
+              # ── System update ──────────────────────────────────────────────
+              yum update -y
+
+              # ── Install Apache, PHP, MariaDB client, and stress ────────────
+              # amazon-linux-extras provides PHP 7.4 on AL2.
+              # stress is installed for CPU auto-scaling verification.
+              amazon-linux-extras enable php7.4 -y
+              yum install -y httpd php php-mysqlnd mariadb
+              amazon-linux-extras install epel -y && yum install -y stress
+
+              # ── Enable and start Apache ────────────────────────────────────
+              systemctl enable httpd
+              systemctl start httpd
+
+              # ── Deploy the Cafe application ────────────────────────────────
+              # Changed: Point wget to our S3 bucket in us-east-1 and keep the
+              # extracted cafe/ directory intact at /var/www/html/cafe/.
+              cd /var/www/html
+              wget -q https://tessa-cafe-assets-111859959124.s3.us-east-1.amazonaws.com/cafe.zip
+              unzip -q cafe.zip
+              rm -f cafe.zip
+
+              # ── Configure application database parameters ──────────────────
+              # Changed: Populate the exact PHP variables expected by menu.php,
+              # processOrder.php, and orderHistory.php directly from CloudFormation
+              # parameters so no external Secrets Manager secrets are needed.
+              cat > /var/www/html/cafe/getAppParameters.php <<APPCONFIG
+              <?php
+              \$db_url         = '${RDSInstance.Endpoint.Address}';
+              \$db_name        = '${DBName}';
+              \$db_user        = '${DBUsername}';
+              \$db_password    = '${DBPassword}';
+              \$currency       = '$';
+              \$timezone       = 'America/Chicago';
+              \$showServerInfo = 'true';
+              ?>
+              APPCONFIG
+
+              # ── Seed RDS database schema idempotently ──────────────────────
+              # Changed: Download db.zip and import the schema into ${DBName} only
+              # if the product table does not exist yet, preserving orders across
+              # ASG scale-out events.
+              cd /tmp
+              wget -q https://tessa-cafe-assets-111859959124.s3.us-east-1.amazonaws.com/db.zip
+              unzip -qo db.zip
+              TABLE_EXISTS=$(mysql -h '${RDSInstance.Endpoint.Address}' -u '${DBUsername}' -p'${DBPassword}' -N -s -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DBName}' AND table_name='product';" || echo "0")
+              if [ "$TABLE_EXISTS" -eq "0" ]; then
+                sed -e '/DROP DATABASE/d' -e '/CREATE DATABASE/d' -e '/USE cafe_db/d' /tmp/db/sql/create-db.sql | mysql -h '${RDSInstance.Endpoint.Address}' -u '${DBUsername}' -p'${DBPassword}' '${DBName}'
+              fi
+              rm -rf /tmp/db /tmp/db.zip
+
+              # ── Set correct file ownership ─────────────────────────────────
+              chown -R apache:apache /var/www/html
+
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: Cafe Web Server
+
+  # ── Auto Scaling Group ─────────────────────────────────────────────────────
+  # Spans both private subnets so instances are distributed across AZs.
+  # Instances are registered directly with the ALB target group so the ALB
+  # can start forwarding traffic as soon as an instance passes the health check.
+  # The TargetTrackingScaling policy keeps average CPU at 60%; CloudFormation
+  # manages both scale-out and scale-in alarms automatically.
+
+  CafeAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: CafeASG
+      LaunchTemplate:
+        LaunchTemplateId: !Ref CafeLaunchTemplate
+        Version: !GetAtt CafeLaunchTemplate.LatestVersionNumber   # Always use the latest template version
+      MinSize: !Ref ASGMinSize       # Default 1 — parameterized for environment flexibility
+      MaxSize: !Ref ASGMaxSize       # Default 4 — parameterized for environment flexibility
+      DesiredCapacity: !Ref ASGMinSize
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1ID'   # AZ1 private subnet
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet2ID'   # AZ2 private subnet
+      TargetGroupARNs:
+        - !Ref ALBTargetGroup        # Register new instances with the ALB target group automatically
+      HealthCheckType: ELB           # Use ALB health checks (HTTP /cafe/index.php) instead of EC2 status checks
+      HealthCheckGracePeriod: 300    # 5 minutes for UserData bootstrap to complete before health checks begin
+      Tags:
+        - Key: Name
+          Value: Cafe ASG Instance
+          PropagateAtLaunch: true    # Tag is applied to each launched instance
+
+  # ── CPU Scaling Policy ─────────────────────────────────────────────────────
+  # Added: target tracking at 60% average CPU is a reasonable starting point for
+  # a web workload. CloudFormation automatically creates the CloudWatch alarms.
+  # Adjust TargetValue based on observed steady-state CPU for this application.
+
+  CPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref CafeAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60.0            # Scale out when average CPU exceeds 60%, scale in when it drops below
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # RDS MYSQL — MULTI-AZ
+  # Added: replaces the application-managed state that would have been on the
+  # single EC2 instance's EBS volume. Moving the database to RDS gives you
+  # automated backups, Multi-AZ failover, and no data loss on instance churn.
+  # ════════════════════════════════════════════════════════════════════════════
+
+  # ── DB Subnet Group ────────────────────────────────────────────────────────
+  # RDS requires a subnet group that spans at least two AZs to support Multi-AZ
+  # deployments. Both private subnets are included; RDS chooses the placement.
+
+  RDSSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Cafe RDS subnet group - spans both private subnets for Multi-AZ support
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1ID'   # AZ1 private subnet
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet2ID'   # AZ2 private subnet
+      Tags:
+        - Key: Name
+          Value: Cafe RDS Subnet Group
+
+  # ── RDS Instance ───────────────────────────────────────────────────────────
+  # MySQL 8.0 on the parameterized instance class (default db.t3.micro).
+  # MultiAZ is parameterized — set to true for production, false for dev/lab.
+  # PubliclyAccessible: false ensures the instance has no public IP; it is only
+  # reachable from within the VPC (i.e., from the web server SG).
+  # Changed: Removed DeletionPolicy: Snapshot so lab resources delete cleanly
+  # during assignment teardown without leaving retained snapshots behind.
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: cafe-db
+      DBName: !Ref DBName
+      Engine: mysql
+      EngineVersion: '8.0'
+      DBInstanceClass: !Ref DBInstanceClass    # Parameterized — default db.t3.micro
+      AllocatedStorage: !Ref DBAllocatedStorage
+      StorageType: gp2
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword      # NoEcho parameter — never logged or displayed
+      DBSubnetGroupName: !Ref RDSSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup                # Only web servers can connect on port 3306
+      MultiAZ: !Ref DBMultiAZ                  # Parameterized — true creates a standby in the second AZ
+      PubliclyAccessible: false                # No public IP; accessible only within the VPC
+      BackupRetentionPeriod: 7                 # Retain automated backups for 7 days
+      Tags:
+        - Key: Name
+          Value: Cafe RDS MySQL
+
+######################
+# Outputs section
+######################
+
+Outputs:
+
+  # ── ALB URL ────────────────────────────────────────────────────────────────
+  # Updated: replaces the old WebServerInstance.PublicDnsName output.
+  # The ALB DNS name is the single entry point for the application; it routes
+  # to whichever healthy instances the ASG has running at any given time.
+
+  CafeURL:
+    Description: URL of the Cafe application via the Application Load Balancer
+    Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}/cafe/index.php'
+
+  # ── RDS Endpoint ───────────────────────────────────────────────────────────
+  # Added: surfaces the RDS hostname for connection testing and debugging.
+  # This value is also injected into getAppParameters.php by Launch Template UserData.
+
+  RDSEndpoint:
+    Description: RDS MySQL endpoint address
+    Value: !GetAtt RDSInstance.Endpoint.Address
+
+  # ── ALB DNS Name (plain) ───────────────────────────────────────────────────
+  # Added: the raw DNS name without a path, useful if you need to point a Route 53
+  # alias record or CNAME at the ALB from outside this stack.
+
+  ALBDNSName:
+    Description: Application Load Balancer DNS name (use for Route 53 alias or CNAME)
+    Value: !GetAtt ApplicationLoadBalancer.DNSName

@@ -1,0 +1,421 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: >-
+  Network Template: Multi-AZ network for the Cafe app.
+  Creates a VPC with 2 public subnets, 2 private subnets across 2 AZs,
+  one NAT Gateway per AZ for private-subnet egress, and a Bastion host
+  in Public Subnet 1 for SSH access.
+
+# This template creates:
+#   VPC
+#   Internet Gateway
+#   Public Route Table (shared by both public subnets)
+#   Public Subnet 1 (AZ1) + Public Subnet 2 (AZ2)
+#   Private Subnet 1 (AZ1) + Private Subnet 2 (AZ2)
+#   Elastic IP + NAT Gateway for AZ1
+#   Elastic IP + NAT Gateway for AZ2
+#   Private Route Table for AZ1 (routes 0.0.0.0/0 → NAT GW AZ1)
+#   Private Route Table for AZ2 (routes 0.0.0.0/0 → NAT GW AZ2)
+#   Bastion Security Group (SSH from WorkstationIP only)
+#   Bastion EC2 Instance (in Public Subnet 1)
+
+######################
+# Parameters section
+######################
+
+Parameters:
+
+  # ── CIDR blocks ────────────────────────────────────────────────────────────
+
+  VpcCIDR:
+    Description: CIDR block for the VPC
+    Type: String
+    Default: 10.0.0.0/16
+
+  PublicSubnet1CIDR:
+    Description: CIDR for Public Subnet 1 (AZ1)
+    Type: String
+    Default: 10.0.0.0/24
+
+  PublicSubnet2CIDR:
+    Description: CIDR for Public Subnet 2 (AZ2)
+    Type: String
+    Default: 10.0.1.0/24
+
+  PrivateSubnet1CIDR:
+    Description: CIDR for Private Subnet 1 (AZ1)
+    Type: String
+    Default: 10.0.2.0/23
+
+  PrivateSubnet2CIDR:
+    Description: CIDR for Private Subnet 2 (AZ2)
+    Type: String
+    Default: 10.0.4.0/23
+
+  # ── Bastion access ─────────────────────────────────────────────────────────
+
+  WorkstationIP:
+    Description: >-
+      Your workstation's public IP address in /32 CIDR notation
+      (e.g. 203.0.113.42/32). Only this IP is allowed to SSH into the Bastion.
+    Type: String
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/32$'
+    ConstraintDescription: Must be a valid IPv4 address in x.x.x.x/32 format.
+
+  # ── Bastion key pair ───────────────────────────────────────────────────────
+
+  KeyPairName:
+    Description: Name of an existing EC2 KeyPair for Bastion SSH access
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: cloud-class-fall-2026-nv
+
+  # ── Bastion AMI (resolved dynamically from SSM) ───────────────────────────
+
+  AmazonLinuxAMIID:
+    Description: Latest Amazon Linux 2 AMI from SSM Parameter Store
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+
+######################
+# Resources section
+######################
+
+Resources:
+
+  # ── VPC ────────────────────────────────────────────────────────────────────
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      CidrBlock: !Ref VpcCIDR     # Parameterized — was hard-coded 10.0.0.0/16
+      Tags:
+        - Key: Name
+          Value: Cafe VPC
+
+  # ── Internet Gateway ───────────────────────────────────────────────────────
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: Cafe IGW
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── Public Route Table (shared by both public subnets) ─────────────────────
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: Cafe Public Route Table
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # ── Public Subnet 1 — AZ1 ──────────────────────────────────────────────────
+  # Hosts the Bastion instance and NAT Gateway for AZ1.
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1CIDR     # 10.0.0.0/24
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ''                           # First AZ in the deployed region
+      MapPublicIpOnLaunch: true             # Instances get public IPs automatically
+      Tags:
+        - Key: Name
+          Value: Cafe Public Subnet 1
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet1NetworkAclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      NetworkAclId: !GetAtt VPC.DefaultNetworkAcl
+
+  # ── Public Subnet 2 — AZ2 ──────────────────────────────────────────────────
+  # Added for Multi-AZ: second public subnet in a different AZ.
+  # Hosts NAT Gateway for AZ2.
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2CIDR     # 10.0.1.0/24
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ''                           # Second AZ in the deployed region
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Cafe Public Subnet 2
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2NetworkAclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      NetworkAclId: !GetAtt VPC.DefaultNetworkAcl
+
+  # ── Private Subnet 1 — AZ1 ─────────────────────────────────────────────────
+  # Added for Multi-AZ: private subnet for app/DB tier in AZ1.
+  # Egress via NAT Gateway 1 (see PrivateRouteTable1).
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet1CIDR    # 10.0.2.0/23
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ''
+      Tags:
+        - Key: Name
+          Value: Cafe Private Subnet 1
+
+  # ── Private Subnet 2 — AZ2 ─────────────────────────────────────────────────
+  # Added for Multi-AZ: private subnet for app/DB tier in AZ2.
+  # Egress via NAT Gateway 2 (see PrivateRouteTable2).
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet2CIDR    # 10.0.4.0/23
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ''
+      Tags:
+        - Key: Name
+          Value: Cafe Private Subnet 2
+
+  # ── Elastic IPs for NAT Gateways ───────────────────────────────────────────
+  # Each NAT Gateway requires a dedicated Elastic IP.
+  # Domain must be "vpc" for use with a VPC NAT Gateway.
+
+  NatGateway1EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment         # IGW must be attached before allocating EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: Cafe NAT GW 1 EIP
+
+  NatGateway2EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: Cafe NAT GW 2 EIP
+
+  # ── NAT Gateway 1 — AZ1 ────────────────────────────────────────────────────
+  # Placed in Public Subnet 1 so private instances in AZ1 can reach the internet
+  # without being directly reachable from outside the VPC.
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway1EIP.AllocationId
+      SubnetId: !Ref PublicSubnet1          # NAT Gateways must live in a public subnet
+      Tags:
+        - Key: Name
+          Value: Cafe NAT Gateway 1
+
+  # ── NAT Gateway 2 — AZ2 ────────────────────────────────────────────────────
+  # Separate NAT Gateway for AZ2 — avoids cross-AZ data transfer charges
+  # and removes the NAT Gateway as a single point of failure.
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway2EIP.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: Cafe NAT Gateway 2
+
+  # ── Private Route Table 1 — AZ1 ────────────────────────────────────────────
+  # Routes outbound internet traffic from Private Subnet 1 through NAT GW 1.
+  # Private-to-private traffic stays within the VPC (no explicit route needed).
+
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: Cafe Private Route Table 1
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1        # Route to internet goes through NAT GW, not IGW
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  # ── Private Route Table 2 — AZ2 ────────────────────────────────────────────
+  # Routes outbound internet traffic from Private Subnet 2 through NAT GW 2.
+
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: Cafe Private Route Table 2
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+  # ── Bastion Security Group ─────────────────────────────────────────────────
+  # Restricts SSH access to the Bastion to a single trusted workstation IP.
+  # The app stack imports this SG ID so private instances can allow inbound
+  # SSH from the Bastion (using SG-to-SG rules rather than CIDR ranges).
+
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH to Bastion from WorkstationIP only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref WorkstationIP        # SSH locked to your workstation /32
+      Tags:
+        - Key: Name
+          Value: Cafe Bastion Security Group
+
+  # ── Bastion EC2 Instance ───────────────────────────────────────────────────
+  # Jump host placed in Public Subnet 1 (AZ1). SSH here first, then hop to
+  # private instances. Uses the KeyPairName parameter for authentication.
+  # t2.micro keeps costs low; replace with t3.micro in regions without t2.
+
+  BastionInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t2.micro
+      ImageId: !Ref AmazonLinuxAMIID        # Latest Amazon Linux 2, resolved via SSM
+      KeyName: !Ref KeyPairName             # cloud-class-fall-2026-nv by default
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true    # Bastion must be reachable from the internet
+          DeviceIndex: 0
+          DeleteOnTermination: true
+          SubnetId: !Ref PublicSubnet1      # Place Bastion in AZ1 public subnet
+          GroupSet:
+            - !Ref BastionSecurityGroup     # Only the Bastion SG — no other inbound rules
+      Tags:
+        - Key: Name
+          Value: Cafe Bastion Host
+
+######################
+# Outputs section
+######################
+
+Outputs:
+
+  # ── VPC ───────────────────────────────────────────────────────────────────
+  # Exported so the application stack can place security groups and resources
+  # in the same VPC without hard-coding the VPC ID.
+
+  VPC:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub '${AWS::StackName}-VPCID'
+
+  # ── Public Subnets ────────────────────────────────────────────────────────
+  # Exported for load balancers, Bastion replacements, or any public-facing
+  # resources the application stack needs to place across two AZs.
+
+  PublicSubnet1:
+    Description: Public Subnet 1 ID (AZ1) — hosts Bastion and NAT GW 1
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicSubnet1ID'
+
+  PublicSubnet2:
+    Description: Public Subnet 2 ID (AZ2) — hosts NAT GW 2
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicSubnet2ID'
+
+  # ── Private Subnets ───────────────────────────────────────────────────────
+  # Exported for app servers, RDS instances, and any private-tier resources
+  # the application stack distributes across AZs.
+
+  PrivateSubnet1:
+    Description: Private Subnet 1 ID (AZ1)
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: !Sub '${AWS::StackName}-PrivateSubnet1ID'
+
+  PrivateSubnet2:
+    Description: Private Subnet 2 ID (AZ2)
+    Value: !Ref PrivateSubnet2
+    Export:
+      Name: !Sub '${AWS::StackName}-PrivateSubnet2ID'
+
+  # ── Bastion Security Group ────────────────────────────────────────────────
+  # Exported so private-instance security groups in the application stack
+  # can reference this SG as an inbound SSH source (SG-to-SG rule),
+  # avoiding the need to know the Bastion's specific IP.
+
+  BastionSecurityGroup:
+    Description: Bastion Host Security Group ID
+    Value: !Ref BastionSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-BastionSGID'
+
+  # ── Bastion Public IP ─────────────────────────────────────────────────────
+  # Not exported (not needed by the app stack), but surfaced as a stack output
+  # so you can SSH to the Bastion immediately after deploy without looking it up.
+
+  BastionPublicIP:
+    Description: Public IP address of the Bastion host
+    Value: !GetAtt BastionInstance.PublicIp
